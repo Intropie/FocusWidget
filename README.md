@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="logo.ico" width="76" alt="FocusWidget Logo" />
+<img src="logo.png" width="76" alt="FocusWidget Logo" />
 
 # FocusWidget
 
