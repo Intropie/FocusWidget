@@ -9,7 +9,7 @@ from PySide6.QtCore import (
     QByteArray,
     QEasingCurve,
     QPoint,
-    QPropertyAnimation,
+    QVariantAnimation,
     QRect,
     QRectF,
     QSize,
@@ -787,9 +787,14 @@ class FocusWidget(QWidget):
         self._resize_start_geom: QRect | None = None
         self.resize_margin = 8
 
-        self.anim = QPropertyAnimation(self, b"geometry")
-        self.anim.setDuration(230)
+        self._is_animating = False
+        self._anim_rect = QRectF()
+        self._target_screen_rect = QRect()
+
+        self.anim = QVariantAnimation(self)
+        self.anim.setDuration(200)
         self.anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.anim.valueChanged.connect(self._on_anim_value_changed)
         self.anim.finished.connect(self._on_anim_finished)
 
         self.collapse_timer = QTimer(self)
@@ -806,8 +811,12 @@ class FocusWidget(QWidget):
         self._load_notes()
         self._setup_tray()
 
-        x = self.config.get("x", 120)
-        y = self.config.get("y", 120)
+        screen = QApplication.primaryScreen().availableGeometry()
+        default_x = screen.x() + screen.width() - self.expanded_size.width() - 24
+        default_y = screen.y() + 24
+
+        x = self.config.get("x", default_x)
+        y = self.config.get("y", default_y)
         self.setGeometry(x, y, self.expanded_size.width(), self.expanded_size.height())
         self._sync_timer_ui()
 
@@ -914,8 +923,13 @@ class FocusWidget(QWidget):
         return {}
 
     def _save_config(self):
+        base_rect = self._target_screen_rect if (self._is_animating and not self._target_screen_rect.isNull()) else self.geometry()
+        save_x = base_rect.x()
+        if self.view_state != self.STATE_EXPANDED:
+            save_x = base_rect.x() + base_rect.width() - self.expanded_size.width()
+
         data = {
-            "x": self.x(),
+            "x": save_x,
             "y": self.y(),
             "width": self.expanded_size.width(),
             "height": self.expanded_size.height(),
@@ -1625,10 +1639,22 @@ class FocusWidget(QWidget):
         target = self.STATE_BAR if self.is_running else self.STATE_DOT
         self._morph_to(target)
 
+    def _current_visual_screen_rect(self) -> QRectF:
+        if self._is_animating and not self._anim_rect.isNull():
+            return QRectF(
+                self.x() + self._anim_rect.x(),
+                self.y() + self._anim_rect.y(),
+                self._anim_rect.width(),
+                self._anim_rect.height(),
+            )
+        g = self.geometry()
+        return QRectF(g.x(), g.y(), g.width(), g.height())
+
     def _morph_to(self, target_state: str):
-        if self.view_state == target_state and self.anim.state() != QPropertyAnimation.Running:
+        if self.view_state == target_state and self.anim.state() != QVariantAnimation.Running:
             return
 
+        current_visual = self._current_visual_screen_rect()
         self.anim.stop()
         self.view_state = target_state
 
@@ -1642,20 +1668,57 @@ class FocusWidget(QWidget):
         else:
             target_size = self.dot_size
 
-        x, y = self.x(), self.y()
-        screen = self.screen().availableGeometry()
-        if x + target_size.width() > screen.right():
-            x = screen.right() - target_size.width() - 8
-        if y + target_size.height() > screen.bottom():
-            y = screen.bottom() - target_size.height() - 8
+        # Фиксируем правый край: сворачиваемся вправо, раскрываемся влево
+        right_edge = round(current_visual.x() + current_visual.width())
+        x = right_edge - target_size.width()
+        y = round(current_visual.y())
 
-        end_rect = QRect(x, y, target_size.width(), target_size.height())
-        self.anim.setStartValue(self.geometry())
-        self.anim.setEndValue(end_rect)
+        screen = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        min_x = screen.x() + 8
+        max_x = screen.x() + screen.width() - target_size.width() - 8
+        min_y = screen.y() + 8
+        max_y = screen.y() + screen.height() - target_size.height() - 8
+
+        x = max(min_x, min(x, max_x))
+        y = max(min_y, min(y, max_y))
+
+        target_rect = QRect(x, y, target_size.width(), target_size.height())
+        self._target_screen_rect = target_rect
+
+        # Расширяем холст окна ОДИН раз до объединения начального и конечного прямоугольников,
+        # чтобы окно Windows не двигалось попиксельно во время анимации (без дёргания).
+        canvas_rect = current_visual.toAlignedRect().united(target_rect)
+        start_local = QRectF(
+            current_visual.x() - canvas_rect.x(),
+            current_visual.y() - canvas_rect.y(),
+            current_visual.width(),
+            current_visual.height(),
+        )
+        end_local = QRectF(
+            target_rect.x() - canvas_rect.x(),
+            target_rect.y() - canvas_rect.y(),
+            target_rect.width(),
+            target_rect.height(),
+        )
+
+        self._anim_rect = start_local
+        self._is_animating = True
+        if self.geometry() != canvas_rect:
+            self.setGeometry(canvas_rect)
+
+        self.anim.setStartValue(start_local)
+        self.anim.setEndValue(end_local)
         self.anim.start()
         self.update()
 
+    def _on_anim_value_changed(self, value):
+        self._anim_rect = QRectF(value)
+        self.update()
+
     def _on_anim_finished(self):
+        self._is_animating = False
+        if not self._target_screen_rect.isNull() and self.geometry() != self._target_screen_rect:
+            self.setGeometry(self._target_screen_rect)
         if self.view_state == self.STATE_EXPANDED:
             self.content.setGeometry(self.rect())
             self.content.show()
@@ -1666,7 +1729,10 @@ class FocusWidget(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
 
-        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        if self._is_animating and not self._anim_rect.isNull():
+            rect = self._anim_rect.adjusted(0.5, 0.5, -0.5, -0.5)
+        else:
+            rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
         alpha = int(self.bg_opacity * 255)
         t = self.current_theme
 
@@ -1708,20 +1774,25 @@ class FocusWidget(QWidget):
             p.drawEllipse(QRectF(cx - dot_r, cy - dot_r, dot_r * 2, dot_r * 2))
             return
 
-        radius = 20.0
+        radius = min(20.0, rect.width() / 2.0, rect.height() / 2.0)
         p.setPen(QPen(QColor(255, 255, 255, 34), 1))
         p.setBrush(QColor(20, 21, 27, alpha))
         p.drawRoundedRect(rect, radius, radius)
 
-        grip_pen = QPen(QColor(255, 255, 255, 55), 1.3, Qt.SolidLine, Qt.RoundCap)
-        p.setPen(grip_pen)
-        w, h = self.width(), self.height()
-        p.drawLine(w - 13, h - 6, w - 6, h - 13)
-        p.drawLine(w - 9, h - 6, w - 6, h - 9)
+        if not self._is_animating:
+            grip_pen = QPen(QColor(255, 255, 255, 55), 1.3, Qt.SolidLine, Qt.RoundCap)
+            p.setPen(grip_pen)
+            w, h = self.width(), self.height()
+            # Правый нижний уголок
+            p.drawLine(w - 13, h - 6, w - 6, h - 13)
+            p.drawLine(w - 9, h - 6, w - 6, h - 9)
+            # Левый нижний уголок
+            p.drawLine(13, h - 6, 6, h - 13)
+            p.drawLine(9, h - 6, 6, h - 9)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.view_state == self.STATE_EXPANDED:
+        if self.view_state == self.STATE_EXPANDED and not self._is_animating:
             self.content.setGeometry(self.rect())
 
     # --- Перетаскивание и изменение размера мышкой ---
@@ -1729,10 +1800,15 @@ class FocusWidget(QWidget):
         if self.view_state != self.STATE_EXPANDED:
             return None
         m = self.resize_margin + 4
+        on_left = pos.x() <= m
         on_right = pos.x() >= self.width() - m
         on_bottom = pos.y() >= self.height() - m
+        if on_left and on_bottom:
+            return "bl"
         if on_right and on_bottom:
             return "br"
+        if on_left:
+            return "l"
         if on_right:
             return "r"
         if on_bottom:
@@ -1759,13 +1835,20 @@ class FocusWidget(QWidget):
     def mouseMoveEvent(self, event):
         if self._resize_mode and self._resize_start_geom:
             delta = event.globalPosition().toPoint() - self._resize_start_pos
-            new_w = self._resize_start_geom.width()
-            new_h = self._resize_start_geom.height()
-            if "r" in self._resize_mode:
-                new_w = max(self.MIN_WIDTH, min(620, new_w + delta.x()))
+            orig = self._resize_start_geom
+            new_x, new_y = orig.x(), orig.y()
+            new_w, new_h = orig.width(), orig.height()
+
+            if "l" in self._resize_mode:
+                new_w = max(self.MIN_WIDTH, min(620, orig.width() - delta.x()))
+                new_x = (orig.x() + orig.width()) - new_w
+            elif "r" in self._resize_mode:
+                new_w = max(self.MIN_WIDTH, min(620, orig.width() + delta.x()))
+
             if "b" in self._resize_mode:
-                new_h = max(self.MIN_HEIGHT, min(720, new_h + delta.y()))
-            self.resize(new_w, new_h)
+                new_h = max(self.MIN_HEIGHT, min(720, orig.height() + delta.y()))
+
+            self.setGeometry(new_x, new_y, new_w, new_h)
             self.expanded_size = QSize(new_w, new_h)
             event.accept()
             return
@@ -1778,7 +1861,9 @@ class FocusWidget(QWidget):
         edge = self._detect_resize_edge(event.position().toPoint())
         if edge == "br":
             self.setCursor(Qt.SizeFDiagCursor)
-        elif edge == "r":
+        elif edge == "bl":
+            self.setCursor(Qt.SizeBDiagCursor)
+        elif edge in ("l", "r"):
             self.setCursor(Qt.SizeHorCursor)
         elif edge == "b":
             self.setCursor(Qt.SizeVerCursor)
