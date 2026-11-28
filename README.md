@@ -10,16 +10,18 @@ Minimalist focus timer & local Markdown notes widget for Windows.
 
 <br>
 
-| Timer (RU) | Timer (EN) |
-| :---: | :---: |
-| <img src="assets/timer.png" width="280" alt="Timer RU" /> | <img src="assets/timerEN.png" width="280" alt="Timer EN" /> |
+| Timer |
+| :---: |
+| <img src="assets/timer.png" width="280" alt="Timer RU" /> |
 
-| Notes (`.md`) | Settings |
+| Notes | Settings |
 | :---: | :---: |
 | <img src="assets/notes.png" width="280" alt="Notes" /> | <img src="assets/settings.png" width="280" alt="Settings" /> |
 
 <br>
 
+| TimeBar |
+| :---: |
 <img src="assets/bar.png" width="320" alt="Collapsed Bar" />
 
 </div>
