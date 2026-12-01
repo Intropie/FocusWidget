@@ -64,8 +64,9 @@ if getattr(sys, "frozen", False):
 else:
     APP_DIR = Path(__file__).resolve().parent
 
-NOTES_DIR = APP_DIR / "notes"
+NOTES_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "FocusWidget" / "notes"
 NOTES_FILE = NOTES_DIR / "notes.md"
+LEGACY_NOTES_FILE = APP_DIR / "notes" / "notes.md"
 CONFIG_FILE = APP_DIR / "config.json"
 
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -107,6 +108,10 @@ LANGUAGES = {
         "autostart": "Запускать с Windows",
         "open_notes": "Открыть папку с заметками",
         "close_widget": "Закрыть виджет",
+        "orientation": "Ориентация полоски",
+        "orientation_auto": "Авто (по краю)",
+        "orientation_horizontal": "Горизонтальная",
+        "orientation_vertical": "Вертикальная",
         "minutes": "м",
         "theme_names": {"indigo": "Индиго", "sunset": "Закат", "emerald": "Изумруд", "neon": "Коралл", "mono": "Графит"},
     },
@@ -136,6 +141,10 @@ LANGUAGES = {
         "autostart": "Start with Windows",
         "open_notes": "Open notes folder",
         "close_widget": "Close widget",
+        "orientation": "Progress orientation",
+        "orientation_auto": "Auto (by edge)",
+        "orientation_horizontal": "Horizontal",
+        "orientation_vertical": "Vertical",
         "minutes": "m",
         "theme_names": {"indigo": "Indigo", "sunset": "Sunset", "emerald": "Emerald", "neon": "Coral", "mono": "Graphite"},
     },
@@ -494,6 +503,12 @@ class NotesStorage:
     @staticmethod
     def load() -> list[dict]:
         NotesStorage.ensure_dir()
+        if not NOTES_FILE.exists() and LEGACY_NOTES_FILE.exists():
+            try:
+                NOTES_FILE.parent.mkdir(parents=True, exist_ok=True)
+                NOTES_FILE.write_text(LEGACY_NOTES_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+            except OSError:
+                pass
         if not NOTES_FILE.exists():
             return []
 
@@ -600,11 +615,24 @@ class TactileTimeLabel(QLabel):
 # Плавная градиентная полоса прогресса (внутри развёрнутого окна)
 # ---------------------------------------------------------------------------
 class SmoothProgressBar(QWidget):
-    def __init__(self, theme: dict, parent=None):
+    def __init__(self, theme: dict, orientation="horizontal", parent=None):
         super().__init__(parent)
-        self.setFixedHeight(8)
+        self.orientation = orientation
+        self.setFixedHeight(8) if orientation == "horizontal" else self.setFixedWidth(8)
         self._progress = 1.0
         self._theme = theme
+
+    def set_orientation(self, orientation: str):
+        if orientation not in ("horizontal", "vertical"):
+            return
+        self.orientation = orientation
+        if orientation == "horizontal":
+            self.setMinimumSize(0, 8)
+            self.setMaximumSize(16777215, 8)
+        else:
+            self.setMinimumSize(8, 0)
+            self.setMaximumSize(8, 16777215)
+        self.update()
 
     def set_theme(self, theme: dict):
         self._theme = theme
@@ -619,24 +647,34 @@ class SmoothProgressBar(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
 
         rect = QRectF(0, 0, self.width(), self.height())
-        radius = self.height() / 2
+        radius = min(rect.width(), rect.height()) / 2
 
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(255, 255, 255, 22))
         p.drawRoundedRect(rect, radius, radius)
 
-        fill_w = rect.width() * self._progress
-        if fill_w > 1.5:
+        if self.orientation == "vertical":
+            fill_h = rect.height() * self._progress
+            if fill_h > 1.5:
+                fill_rect = QRectF(0, rect.bottom() - fill_h, rect.width(), fill_h)
+                grad = QLinearGradient(0, rect.bottom(), 0, rect.top())
+            else:
+                return
+        else:
+            fill_w = rect.width() * self._progress
+            if fill_w <= 1.5:
+                return
             fill_rect = QRectF(0, 0, fill_w, rect.height())
             grad = QLinearGradient(0, 0, rect.width(), 0)
-            if self._progress > 0.25:
-                grad.setColorAt(0.0, QColor(self._theme["start"]))
-                grad.setColorAt(1.0, QColor(self._theme["end"]))
-            else:
-                grad.setColorAt(0.0, QColor(self._theme["warn_start"]))
-                grad.setColorAt(1.0, QColor(self._theme["warn_end"]))
-            p.setBrush(grad)
-            p.drawRoundedRect(fill_rect, radius, radius)
+
+        if self._progress > 0.25:
+            grad.setColorAt(0.0, QColor(self._theme["start"]))
+            grad.setColorAt(1.0, QColor(self._theme["end"]))
+        else:
+            grad.setColorAt(0.0, QColor(self._theme["warn_start"]))
+            grad.setColorAt(1.0, QColor(self._theme["warn_end"]))
+        p.setBrush(grad)
+        p.drawRoundedRect(fill_rect, radius, radius)
 
 
 # ---------------------------------------------------------------------------
@@ -776,6 +814,11 @@ class FocusWidget(QWidget):
         saved_theme = self.config.get("theme", "indigo")
         self.theme_key = saved_theme if saved_theme in GRADIENT_THEMES else "indigo"
 
+        self.progress_orientation = self.config.get("progress_orientation", "auto")
+        if self.progress_orientation not in ("auto", "horizontal", "vertical"):
+            self.progress_orientation = "auto"
+        self.progress_is_vertical = False
+
         self.total_seconds = 25 * 60
         self.remaining_seconds = float(self.total_seconds)
         self.is_running = False
@@ -819,6 +862,9 @@ class FocusWidget(QWidget):
         y = self.config.get("y", default_y)
         self.setGeometry(x, y, self.expanded_size.width(), self.expanded_size.height())
         self._sync_timer_ui()
+
+    def _on_position_changed(self):
+        self._update_progress_orientation()
 
     @property
     def current_theme(self) -> dict:
@@ -913,6 +959,39 @@ class FocusWidget(QWidget):
             else:
                 self._show_from_tray()
 
+    def _effective_progress_orientation(self) -> str:
+        if self.progress_orientation != "auto":
+            return self.progress_orientation
+        screen = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        distances = {
+            "left": abs(self.x() - screen.left()),
+            "right": abs(screen.right() - self.geometry().right()),
+            "top": abs(self.y() - screen.top()),
+            "bottom": abs(screen.bottom() - self.geometry().bottom()),
+        }
+        edge = min(distances, key=distances.get)
+        return "vertical" if edge in ("left", "right") else "horizontal"
+
+    def _update_progress_orientation(self):
+        """The expanded timer always uses its normal horizontal bar.
+        Orientation is applied only to the collapsed STATE_BAR indicator.
+        """
+        return
+
+    def _progress_bar_geometry(self) -> QRect:
+        page_width = self.timer_page.width()
+        screen = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        left_distance = abs(self.x() - screen.left())
+        right_distance = abs(screen.right() - self.geometry().right())
+        x = 5 if left_distance <= right_distance else max(5, page_width - 13)
+        return QRect(x, 58, 8, max(40, self.timer_page.height() - 112))
+
+    def _rebuild_timer_layout(self):
+        return
+
+    def _collapsed_bar_is_vertical(self) -> bool:
+        return self._effective_progress_orientation() == "vertical"
+
     # --- Конфиг ---
     def _load_config(self) -> dict:
         if CONFIG_FILE.exists():
@@ -938,6 +1017,7 @@ class FocusWidget(QWidget):
             "theme": self.theme_key,
             "language": self.language,
             "always_on_top": self.topmost_cb.isChecked() if hasattr(self, "topmost_cb") else True,
+            "progress_orientation": self.progress_orientation,
         }
         try:
             CONFIG_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -1130,6 +1210,7 @@ class FocusWidget(QWidget):
 
     def _build_timer_page(self) -> QWidget:
         page = QWidget()
+        self.timer_page = page
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 10, 0, 0)
         layout.setSpacing(12)
@@ -1139,6 +1220,7 @@ class FocusWidget(QWidget):
         layout.addWidget(self.time_label)
 
         self.progress_bar = SmoothProgressBar(self.current_theme)
+        self.timer_layout = layout
         layout.addWidget(self.progress_bar)
 
         self.time_slider = QSlider(Qt.Horizontal)
@@ -1242,6 +1324,44 @@ class FocusWidget(QWidget):
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
         """
 
+    def _settings_combo_stylesheet(self) -> str:
+        return """
+            QComboBox {
+                background-color: rgb(42, 43, 49);
+                color: rgb(236, 238, 242);
+                border: 1px solid rgb(70, 71, 79);
+                border-radius: 9px;
+                padding: 0 24px 0 10px;
+                min-height: 30px;
+                font-size: 12px;
+                font-weight: 500;
+            }
+            QComboBox:hover { border-color: rgb(115, 117, 130); }
+            QComboBox:focus { border-color: rgb(130, 144, 255); }
+            QComboBox::drop-down {
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 30px;
+                border: none;
+                background: transparent;
+            }
+            QComboBox::down-arrow {
+                image: none;
+                width: 7px;
+                height: 7px;
+                border-right: 1px solid rgb(190, 194, 205);
+                border-bottom: 1px solid rgb(190, 194, 205);
+            }
+            QComboBox QAbstractItemView {
+                background-color: rgb(42, 43, 49);
+                color: rgb(236, 238, 242);
+                border: 1px solid rgb(70, 71, 79);
+                selection-background-color: rgb(70, 71, 79);
+                padding: 4px;
+                outline: none;
+            }
+        """
+
     def _build_settings_page(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -1297,55 +1417,44 @@ class FocusWidget(QWidget):
         layout.addLayout(swatches_row)
 
         self.language_combo = QComboBox()
-        self.language_combo.addItem("RU", "ru")
-        self.language_combo.addItem("EN", "en")
+        self.language_combo.addItem("Русский", "ru")
+        self.language_combo.addItem("English", "en")
         self.language_combo.setCurrentIndex(0 if self.language == "ru" else 1)
-        self.language_combo.setFixedSize(72, 30)
         self.language_combo.setToolTip("Русский / English")
         self.language_combo.currentIndexChanged.connect(
             lambda index: self._set_language(self.language_combo.itemData(index))
         )
-        self.language_combo.setStyleSheet("""
-            QComboBox {
-                background: rgba(42, 43, 49, 220);
-                color: rgb(236, 238, 242);
-                border: 1px solid rgb(70, 71, 79);
-                border-radius: 9px;
-                padding: 0 24px 0 11px;
-                font-size: 11px;
-                font-weight: 600;
-                letter-spacing: 0.4px;
-            }
-            QComboBox:hover { border-color: rgb(115, 117, 130); }
-            QComboBox:focus { border-color: rgb(130, 144, 255); }
-            QComboBox::drop-down {
-                subcontrol-origin: padding;
-                subcontrol-position: top right;
-                width: 22px;
-                border: none;
-            }
-            QComboBox::down-arrow {
-                image: none;
-                width: 6px;
-                height: 6px;
-                border-right: 1px solid rgb(190, 194, 205);
-                border-bottom: 1px solid rgb(190, 194, 205);
-            }
-            QComboBox QAbstractItemView {
-                background: rgb(36, 37, 42);
-                color: rgb(236, 238, 242);
-                border: 1px solid rgb(70, 71, 79);
-                selection-background-color: rgb(70, 71, 79);
-                padding: 4px;
-            }
-        """)
-        language_row = QHBoxLayout()
-        language_row.setSpacing(10)
+        self.language_combo.setFixedHeight(30)
+        self.language_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.language_combo.setStyleSheet(self._settings_combo_stylesheet())
+
+        language_row = QVBoxLayout()
+        language_row.setSpacing(6)
+        language_row.setContentsMargins(0, 0, 0, 0)
         self.language_lbl = QLabel(self.tr("language"))
         language_row.addWidget(self.language_lbl)
-        language_row.addStretch()
         language_row.addWidget(self.language_combo)
         layout.addLayout(language_row)
+
+        orientation_row = QVBoxLayout()
+        orientation_row.setSpacing(6)
+        orientation_row.setContentsMargins(0, 0, 0, 0)
+        self.orientation_lbl = QLabel(self.tr("orientation"))
+        self.orientation_combo = QComboBox()
+        self.orientation_combo.addItem(self.tr("orientation_auto"), "auto")
+        self.orientation_combo.addItem(self.tr("orientation_horizontal"), "horizontal")
+        self.orientation_combo.addItem(self.tr("orientation_vertical"), "vertical")
+        self.orientation_combo.setCurrentIndex({"auto": 0, "horizontal": 1, "vertical": 2}[self.progress_orientation])
+        self.orientation_combo.currentIndexChanged.connect(
+            lambda index: self._set_progress_orientation(self.orientation_combo.itemData(index))
+        )
+        self.orientation_combo.setFixedHeight(30)
+        self.orientation_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.orientation_combo.setStyleSheet(self._settings_combo_stylesheet())
+        orientation_row.addWidget(self.orientation_lbl)
+        orientation_row.addWidget(self.orientation_combo)
+        layout.addLayout(orientation_row)
+
         self.topmost_cb = QCheckBox(self.tr("always_on_top"))
         self.topmost_cb.setChecked(self.config.get("always_on_top", True))
         self.topmost_cb.setCursor(Qt.PointingHandCursor)
@@ -1411,6 +1520,13 @@ class FocusWidget(QWidget):
         self._apply_language()
         self._save_config()
 
+    def _set_progress_orientation(self, orientation: str):
+        if orientation not in ("auto", "horizontal", "vertical"):
+            return
+        self.progress_orientation = orientation
+        self._update_progress_orientation()
+        self._save_config()
+
     def _apply_language(self):
         self.setWindowTitle("Focus Widget")
         self.btn_tab_timer.setText(self.tr("timer"))
@@ -1425,6 +1541,12 @@ class FocusWidget(QWidget):
         self.op_lbl.setText(self.tr("opacity"))
         self.theme_name_lbl.setText(LANGUAGES[self.language]["theme_names"][self.theme_key])
         self.language_lbl.setText(self.tr("language"))
+        self.language_combo.setItemText(0, "Русский")
+        self.language_combo.setItemText(1, "English")
+        self.orientation_lbl.setText(self.tr("orientation"))
+        self.orientation_combo.setItemText(0, self.tr("orientation_auto"))
+        self.orientation_combo.setItemText(1, self.tr("orientation_horizontal"))
+        self.orientation_combo.setItemText(2, self.tr("orientation_vertical"))
         self.topmost_cb.setText(self.tr("always_on_top"))
         self.autostart_cb.setText(self.tr("autostart"))
         self.btn_folder.setText(self.tr("open_notes"))
@@ -1664,14 +1786,25 @@ class FocusWidget(QWidget):
         if target_state == self.STATE_EXPANDED:
             target_size = self.expanded_size
         elif target_state == self.STATE_BAR:
-            target_size = QSize(max(180, min(self.expanded_size.width(), 280)), self.bar_size.height())
+            if self._collapsed_bar_is_vertical():
+                target_size = QSize(self.bar_size.height(), max(180, min(self.expanded_size.height(), 360)))
+            else:
+                target_size = QSize(max(180, min(self.expanded_size.width(), 280)), self.bar_size.height())
         else:
             target_size = self.dot_size
 
-        # Фиксируем правый край: сворачиваемся вправо, раскрываемся влево
-        right_edge = round(current_visual.x() + current_visual.width())
-        x = right_edge - target_size.width()
-        y = round(current_visual.y())
+        # Keep the collapsed indicator attached to the nearest work-area edge.
+        screen = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        if target_state == self.STATE_BAR and self._collapsed_bar_is_vertical():
+            left_distance = abs(current_visual.x() - screen.left())
+            right_distance = abs(screen.right() - (current_visual.x() + current_visual.width()))
+            x = screen.left() + 8 if left_distance <= right_distance else screen.right() - target_size.width() - 8
+            y = round(current_visual.y())
+        else:
+            # Фиксируем правый край: сворачиваемся вправо, раскрываемся влево
+            right_edge = round(current_visual.x() + current_visual.width())
+            x = right_edge - target_size.width()
+            y = round(current_visual.y())
 
         screen = (self.screen() or QApplication.primaryScreen()).availableGeometry()
         min_x = screen.x() + 8
@@ -1737,17 +1870,25 @@ class FocusWidget(QWidget):
         t = self.current_theme
 
         if self.view_state == self.STATE_BAR:
-            radius = rect.height() / 2.0
+            vertical = self._collapsed_bar_is_vertical()
+            radius = rect.width() / 2.0 if vertical else rect.height() / 2.0
             p.setPen(QPen(QColor(255, 255, 255, 40), 1))
             p.setBrush(QColor(18, 19, 24, max(120, alpha)))
             p.drawRoundedRect(rect, radius, radius)
 
             progress = self.remaining_seconds / self.total_seconds if self.total_seconds > 0 else 0.0
             inner = rect.adjusted(2, 2, -2, -2)
-            fill_w = inner.width() * max(0.0, min(1.0, progress))
-            if fill_w > 2:
+            if vertical:
+                fill_h = inner.height() * max(0.0, min(1.0, progress))
+                fill_rect = QRectF(inner.x(), inner.bottom() - fill_h, inner.width(), fill_h)
+                grad = QLinearGradient(0, inner.bottom(), 0, inner.top())
+            else:
+                fill_w = inner.width() * max(0.0, min(1.0, progress))
                 fill_rect = QRectF(inner.x(), inner.y(), fill_w, inner.height())
                 grad = QLinearGradient(inner.left(), 0, inner.right(), 0)
+
+            fill_size = fill_rect.height() if vertical else fill_rect.width()
+            if fill_size > 2:
                 if progress > 0.25:
                     grad.setColorAt(0.0, QColor(t["start"]))
                     grad.setColorAt(1.0, QColor(t["end"]))
@@ -1756,7 +1897,7 @@ class FocusWidget(QWidget):
                     grad.setColorAt(1.0, QColor(t["warn_end"]))
                 p.setPen(Qt.NoPen)
                 p.setBrush(grad)
-                p.drawRoundedRect(fill_rect, inner.height() / 2.0, inner.height() / 2.0)
+                p.drawRoundedRect(fill_rect, min(fill_rect.width(), fill_rect.height()) / 2, min(fill_rect.width(), fill_rect.height()) / 2)
             return
 
         if self.view_state == self.STATE_DOT:
@@ -1792,6 +1933,8 @@ class FocusWidget(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, "progress_is_vertical") and self.progress_is_vertical and hasattr(self, "progress_bar"):
+            self.progress_bar.setGeometry(self._progress_bar_geometry())
         if self.view_state == self.STATE_EXPANDED and not self._is_animating:
             self.content.setGeometry(self.rect())
 
@@ -1855,6 +1998,7 @@ class FocusWidget(QWidget):
 
         if self._drag_pos is not None:
             self.move(event.globalPosition().toPoint() - self._drag_pos)
+            self._update_progress_orientation()
             event.accept()
             return
 
